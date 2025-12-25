@@ -23,7 +23,72 @@ class GPAGateway:
             request: Request,
             additional_instructions: Optional[str]
     ) -> Message:
-        #TODO:
+        adial_client = AsyncDial(base_url=self.endpoint,
+                                 api_key=request.api_key,
+                                 api_version='2025-01-01-preview')
+
+        chunks = await adial_client.chat.completions.create(
+            stream=True,
+            messages=self.__prepare_gpa_messages(request=request, additional_instructions=additional_instructions),
+            deployment_name="general-purpose-agent",
+            extra_headers={'x-conversation-id': request.headers.get('x-conversation-id')}
+        )
+
+        content = ''
+        custom_content_result: CustomContent = CustomContent(attachments=[])
+        stages_map: dict[int, Stage] = {}
+        async for chunk in chunks:
+            if chunk.choices and len(chunk.choices) > 0:
+                delta = chunk.choices[0].delta
+                if delta and delta.content:
+                    stage.append_content(delta.content)
+                    content += delta.content
+                if custom_content := delta.custom_content:
+                    if custom_content.attachments:
+                        custom_content_result.attachments.extend(custom_content.attachments)
+
+                    if custom_content.state:
+                        custom_content_result.state = custom_content.state
+
+                    # propagating stages
+                    custom_content_dict = custom_content.dict(exclude_none=True)
+                    if stages := custom_content_dict.get("stages"):
+                        for child_stage in stages:
+                            idx = child_stage["index"]
+                            if opened_stage := stages_map.get(idx):
+                                if stg_content := child_stage.get("content"):
+                                    opened_stage.append_content(stg_content)
+                                elif stg_attachments := child_stage.get("attachments"):
+                                    for stg_attachment in stg_attachments:
+                                        opened_stage.add_attachment(Attachment(**stg_attachment))
+                                elif child_stage.get("status") and child_stage.get("status") == 'completed':
+                                    StageProcessor.close_stage_safely(stages_map[idx])
+                            else:
+                                stages_map[idx] = StageProcessor.open_stage(choice, child_stage.get("name"))
+
+        # closing stage
+        for child_stage in stages_map.values():
+            StageProcessor.close_stage_safely(child_stage)
+
+        for attachment in custom_content_result.attachments:
+            choice.add_attachment(
+                Attachment(**attachment.dict(exclude_none=True))
+            )
+
+        choice.set_state(
+            {
+                _IS_GPA: True,
+                _GPA_MESSAGES: custom_content_result.state,
+            }
+        )
+
+        return Message(
+            role=Role.ASSISTANT,
+            content=StrictStr(content),
+        )
+
+
+        #+TODO:
         # ℹ️ Cool thing about DIAL that all the apps that implement /chat/completions endpoint within DIAL infrastructure
         #    can be openai compatible and DIAL SDK supports us with creation of such applications. So, we can use any
         #    OpenAI compatible client (from openai, azureopenai, langchain, whatever...) and communicate with it like
@@ -69,7 +134,36 @@ class GPAGateway:
         raise NotImplementedError()
 
     def __prepare_gpa_messages(self, request: Request, additional_instructions: Optional[str]) -> list[dict[str, Any]]:
-        #TODO:
+        relevant_messages = []
+
+        for idx, message in enumerate(request.messages):
+            if message.role == Role.ASSISTANT:
+                if message.custom_content and message.custom_content.state:
+                    agent_state = message.custom_content.state
+
+                    if agent_state.get(_IS_GPA):
+                        # 1. add user request (user message is always before assistant message)
+                        relevant_messages.append(request.messages[idx - 1].dict(exclude_none=True))
+                        # 2. Copy assistant message
+                        copied_msg = deepcopy(message)
+                        copied_msg.custom_content.state = agent_state.get(_GPA_MESSAGES)
+                        relevant_messages.append(copied_msg.dict(exclude_none=True))
+
+        last_user_message = request.messages[-1]
+        custom_content = last_user_message.custom_content
+        if additional_instructions:
+            relevant_messages.append(
+                {
+                    "role": Role.USER,
+                    "content": f"{last_user_message.content}\n\n{additional_instructions}",
+                    "custom_content": custom_content.dict(exclude_none=True) if custom_content else None,
+                }
+            )
+        else:
+            relevant_messages.append(last_user_message.dict(exclude_none=True))
+
+        return relevant_messages
+        #+TODO:
         # 1. Create `res_messages` empty array, here we will collect all the messages that are related to the GPA agent
         # 2. Make for i loop through range of len of request messages and:
         #       - if it is assistant message then:
@@ -83,4 +177,3 @@ class GPAGateway:
         # 3. Add last message from `additional_instructions` (it will be user message) as dict with none excluded
         # 4. If `additional_instructions` are present we need to make augmentation for last message content in the `res_messages`
         # 5. Return `res_messages`
-        raise NotImplementedError()

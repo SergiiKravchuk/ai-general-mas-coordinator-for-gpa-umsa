@@ -19,14 +19,25 @@ logger = get_logger(__name__)
 class MASCoordinatorApplication(ChatCompletion):
 
     async def chat_completion(self, request: Request, response: Response) -> None:
-        #TODO:
+        with response.create_single_choice() as choice:
+            await MASCoordinator(
+                endpoint=DIAL_ENDPOINT,
+                deployment_name=DEPLOYMENT_NAME,
+                ums_agent_endpoint=UMS_AGENT_ENDPOINT
+            ).handle_request(
+                choice=choice,
+                request=request,
+            )
+        #+TODO:
         # 1. Create single choice with context manager
         # 2. Create MASCoordinator and handle request
-        raise NotImplementedError()
 
+app: DIALApp = DIALApp()
+app.add_chat_completion(deployment_name="mas-coordinator", impl=MASCoordinatorApplication())
 
-
-#TODO:
+if __name__ == '__main__':
+    uvicorn.run(app, port=8055, host="0.0.0.0", log_level="info")
+#+TODO:
 # 1. Create DIALApp
 # 2. Create MASCoordinatorApplication
 # 3. Add to created DIALApp chat_completion with:

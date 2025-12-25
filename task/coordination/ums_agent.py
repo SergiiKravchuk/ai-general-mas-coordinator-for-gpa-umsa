@@ -21,7 +21,30 @@ class UMSAgentGateway:
             request: Request,
             additional_instructions: Optional[str]
     ) -> Message:
-        #TODO:
+        conversation_id = self.__get_ums_conversation_id(request=request)
+
+        if not conversation_id:
+            conversation_id = await self.__create_ums_conversation()
+
+        choice.set_state({_UMS_CONVERSATION_ID: conversation_id})
+
+        user_message_content = request.messages[-1].content
+        # TODO: check best practices of putting additional instructions to message (e.g. before or after user request)?
+        if additional_instructions:
+            user_message_content = f"{user_message_content}\n\n{additional_instructions}"
+
+        content = await self.__call_ums_agent(
+            conversation_id=conversation_id,
+            user_message=user_message_content,
+            stage=stage
+        )
+
+        return Message(
+            role=Role.ASSISTANT,
+            content=StrictStr(content),
+        )
+
+        #+TODO:
         # ⚠️ Important point: we need to provide Agent with conversation history that is related to this particular
         #    Agent, otherwise it will confuse the Agent.
         # 1. Get UMS conversation id. UMS Agent is custom implementation that is storing all the conversation on its
@@ -32,23 +55,35 @@ class UMSAgentGateway:
         # 3. Get last message (the last always will be the user message) and make augmentation with additional instructions
         # 4. Call UMS Agent
         # 5. return assistant message
-        raise NotImplementedError()
-
 
     def __get_ums_conversation_id(self, request: Request) -> Optional[str]:
         """Extract UMS conversation ID from previous messages if it exists"""
-        #TODO:
+
+        for message in request.messages:
+            if message.custom_content and message.custom_content.state:
+                conversation_id = message.custom_content.state.get(_UMS_CONVERSATION_ID)
+                if conversation_id:
+                    return conversation_id
+        return None
+        #+TODO:
         # Iterate through message history, check if custom content with state is present and if it contains
         # _UMS_CONVERSATION_ID, if yes then return it, otherwise return None
-        raise NotImplementedError()
 
     async def __create_ums_conversation(self) -> str:
         """Create a new conversation on UMS agent side"""
-        #TODO:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                url=f"{self.ums_agent_endpoint}/conversations",
+                json={"title": "UMS Agent Conversation"},
+                timeout=30.0
+            )
+            response.raise_for_status()
+            conversation_data = response.json()
+            return conversation_data['id']
+        #+TODO:
         # 1. Create async context manager with httpx.AsyncClient()
         # 2. Make POST request to create conversation https://github.com/khshanovskyi/ai-dial-ums-ui-agent/blob/completed/agent/app.py#L159
         # 3. Get response json and return `id` from it
-        raise NotImplementedError()
 
     async def __call_ums_agent(
             self,
@@ -57,7 +92,44 @@ class UMSAgentGateway:
             stage: Stage
     ) -> str:
         """Call UMS agent and stream the response"""
-        #TODO:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                url=f"{self.ums_agent_endpoint}/conversations/{conversation_id}/chat",
+                json={
+                    "message": {
+                        "role": "user",
+                        "content": user_message
+                    },
+                    "stream": True
+                },
+                timeout=60.0
+            )
+            response.raise_for_status()
+
+            content = ''
+            async for line in response.aiter_lines():
+                if line.startswith('data: '):
+                    data_str = line[6:]
+                    if data_str == '[DONE]':
+                        break
+
+                    try:
+                        data = json.loads(data_str)
+
+                        if 'conversation_id' in data:
+                            continue
+
+                        if 'choices' in data and len(data['choices']) > 0:
+                            delta = data['choices'][0].get('delta', {})
+                            if delta_content := delta.get('content'):
+                                stage.append_content(delta_content)
+                                content += delta_content
+                    except json.JSONDecodeError:
+                        continue
+
+            return content
+
+        #+TODO:
         # 1. Create async context manager with httpx.AsyncClient()
         # 2. Make POST request to chat https://github.com/khshanovskyi/ai-dial-ums-ui-agent/blob/completed/agent/app.py#L216
         #    it applies message as request body: {"message": { "role": "user","content": user_message},"stream": True}
@@ -75,4 +147,3 @@ class UMSAgentGateway:
         #       - If in result you have [DONE] - that means that streaming is finished an you can break the loop
         #       - Make dict from json
         #       - Get content, accumulate it to return after and append content chunks to the stage
-        raise NotImplementedError()
